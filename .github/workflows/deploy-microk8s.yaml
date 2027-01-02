@@ -28,6 +28,19 @@ jobs:
           microk8s status --wait-ready
           microk8s enable dns storage registry
           microk8s kubectl get nodes
+          echo "Waiting for MicroK8s registry on localhost:32000"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:32000/v2/ >/dev/null; then
+              echo "registry is ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "registry did not become ready"
+              microk8s kubectl get pods -A
+              exit 1
+            fi
+            sleep 2
+          done
 
       - name: Allow MicroK8s insecure registry
         run: |
@@ -40,24 +53,33 @@ jobs:
           if path.exists() and path.read_text().strip():
               data = json.loads(path.read_text())
           registries = set(data.get("insecure-registries", []))
-          if "localhost:32000" not in registries:
-              registries.add("localhost:32000")
+          needed = {"localhost:32000", "127.0.0.1:32000"}
+          if not needed.issubset(registries):
+              registries.update(needed)
               data["insecure-registries"] = sorted(registries)
+              path.parent.mkdir(parents=True, exist_ok=True)
               path.write_text(json.dumps(data, indent=2) + "\n")
               print("updated /etc/docker/daemon.json")
           else:
               print("localhost:32000 already allowed")
+          print(path.read_text())
           PY
           sudo systemctl restart docker
-          docker info >/dev/null
+          docker info | grep -A 5 -i "Insecure Registries" || true
 
       - name: Build and push image to MicroK8s registry
         run: |
           IMAGE_TAG="${GITHUB_SHA}"
           docker build -t "${IMAGE_NAME}:${IMAGE_TAG}" -t "${IMAGE_NAME}:1.0" .
-          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+          if ! docker push "${IMAGE_NAME}:${IMAGE_TAG}"; then
+            echo "docker push failed for ${IMAGE_NAME}:${IMAGE_TAG}"
+            curl -v http://127.0.0.1:32000/v2/ || true
+            docker info | grep -A 5 -i "Insecure Registries" || true
+            microk8s kubectl get pods -A
+            exit 1
+          fi
           docker push "${IMAGE_NAME}:1.0"
-          microk8s ctr images ls | grep identity-service || true
+          curl -fsS http://127.0.0.1:32000/v2/_catalog || true
 
       - name: Convert Compose to Kubernetes YAML
         run: |
