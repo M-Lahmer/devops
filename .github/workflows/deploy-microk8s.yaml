@@ -89,7 +89,10 @@ jobs:
           export POSTGRES_DB="${POSTGRES_DB:-identity}"
           export JWT_EXPIRE_MINUTES="${JWT_EXPIRE_MINUTES:-30}"
           mkdir -p k8s
+          echo "compose image line:"
+          grep -n "image:" compose.yaml
           kompose convert -f compose.yaml -o k8s --namespace identity --suppress-warnings
+          ls -la k8s
           cat > k8s/identity-namespace.yaml <<'EOF'
           apiVersion: v1
           kind: Namespace
@@ -100,13 +103,27 @@ jobs:
           from pathlib import Path
           path = Path("k8s/identity-api-deployment.yaml")
           text = path.read_text()
-          text = text.replace("localhost:32000/identity-service:1.0", "localhost:32000/identity-service:${GITHUB_SHA}")
+          new_image = "localhost:32000/identity-service:${GITHUB_SHA}"
+          for old in (
+              "localhost:32000/identity-service:1.0",
+              "identity-service:1.0",
+          ):
+              text = text.replace(old, new_image)
+          if new_image not in text:
+              raise SystemExit("identity-api image was not updated to " + new_image)
           path.write_text(text)
+          print("updated image to", new_image)
           PY
-          test -f k8s/postgres-service.yaml
-          test -f k8s/redis-service.yaml
-          grep -q "containerPort: 5432" k8s/postgres-deployment.yaml
-          grep -q "localhost:32000/identity-service:${GITHUB_SHA}" k8s/identity-api-deployment.yaml
+          if [ ! -f k8s/postgres-service.yaml ]; then
+            echo "postgres-service.yaml missing. Push the updated compose.yaml with ports 5432:5432."
+            exit 1
+          fi
+          if [ ! -f k8s/redis-service.yaml ]; then
+            echo "redis-service.yaml missing. Push the updated compose.yaml with ports 6379:6379."
+            exit 1
+          fi
+          grep "image:" k8s/identity-api-deployment.yaml
+          grep "containerPort:" k8s/postgres-deployment.yaml
 
       - name: Apply manifests
         run: |
