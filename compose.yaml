@@ -3,8 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: identity-service:1.0
-    ports: # port de l'ordinateur hote : port du container
+    image: localhost:32000/identity-service:1.0
+    ports:
       - "8000:8000"
     environment:
       - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER:-identity}:${POSTGRES_PASSWORD:-identity}@postgres:5432/${POSTGRES_DB:-identity}
@@ -12,33 +12,56 @@ services:
       - JWT_EXPIRE_MINUTES=${JWT_EXPIRE_MINUTES:-30}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-    depends_on: # docker attend que postgres et redis soient prets
+    depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    labels:
+      kompose.service.type: nodeport
+      kompose.service.nodeport.port: "30080"
+      kompose.image-pull-policy: Always
+      kompose.service.healthcheck.readiness.http_get_path: /health
+      kompose.service.healthcheck.readiness.http_get_port: "8000"
+      kompose.init.containers.name: wait-for-deps
+      kompose.init.containers.image: busybox:1.36
+      kompose.init.containers.command: '["sh","-c","until nc -z postgres 5432 && nc -z redis 6379; do echo waiting for postgres and redis; sleep 2; done"]'
+    restart: always
     networks:
       - net_identity
 
-  postgres: # pas de port expose : accessible seulement depuis le reseau docker
+  postgres:
     image: postgres:17-alpine
+    ports:
+      - "5432:5432"
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-identity}
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-identity}
       - POSTGRES_DB=${POSTGRES_DB:-identity}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      test: ["CMD", "pg_isready", "-U", "identity", "-d", "identity"]
       interval: 5s
       timeout: 5s
       retries: 10
-    volumes: # conserve les donnees si le container est supprime
+    volumes:
       - postgres_data:/var/lib/postgresql/data
+    labels:
+      kompose.service.type: clusterip
+      kompose.volume.size: 1Gi
+      kompose.volume.storage-class-name: microk8s-hostpath
     networks:
       - net_identity
 
-  redis: # stocke les tokens revoques (logout)
+  redis:
     image: redis:7-alpine
+    ports:
+      - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -46,6 +69,10 @@ services:
       retries: 10
     volumes:
       - redis_data:/data
+    labels:
+      kompose.service.type: clusterip
+      kompose.volume.size: 1Gi
+      kompose.volume.storage-class-name: microk8s-hostpath
     networks:
       - net_identity
 
@@ -55,3 +82,4 @@ networks:
 volumes:
   postgres_data:
   redis_data:
+
