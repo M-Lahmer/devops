@@ -14,6 +14,7 @@ jobs:
       POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
       SECRET_KEY: ${{ secrets.SECRET_KEY }}
       JWT_EXPIRE_MINUTES: ${{ secrets.JWT_EXPIRE_MINUTES }}
+      IMAGE_NAME: localhost:32000/identity-service
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,15 +24,40 @@ jobs:
           command -v docker
           command -v kompose
           command -v microk8s
+          command -v python3
           microk8s status --wait-ready
-          microk8s enable dns storage
+          microk8s enable dns storage registry
           microk8s kubectl get nodes
 
-      - name: Build identity image
-        run: docker build -t identity-service:1.0 .
+      - name: Allow MicroK8s insecure registry
+        run: |
+          sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
 
-      - name: Import image into MicroK8s
-        run: docker save identity-service:1.0 | microk8s ctr image import -
+          path = Path("/etc/docker/daemon.json")
+          data = {}
+          if path.exists() and path.read_text().strip():
+              data = json.loads(path.read_text())
+          registries = set(data.get("insecure-registries", []))
+          if "localhost:32000" not in registries:
+              registries.add("localhost:32000")
+              data["insecure-registries"] = sorted(registries)
+              path.write_text(json.dumps(data, indent=2) + "\n")
+              print("updated /etc/docker/daemon.json")
+          else:
+              print("localhost:32000 already allowed")
+          PY
+          sudo systemctl restart docker
+          docker info >/dev/null
+
+      - name: Build and push image to MicroK8s registry
+        run: |
+          IMAGE_TAG="${GITHUB_SHA}"
+          docker build -t "${IMAGE_NAME}:${IMAGE_TAG}" -t "${IMAGE_NAME}:1.0" .
+          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+          docker push "${IMAGE_NAME}:1.0"
+          microk8s ctr images ls | grep identity-service || true
 
       - name: Convert Compose to Kubernetes YAML
         run: |
@@ -48,13 +74,37 @@ jobs:
           metadata:
             name: identity
           EOF
+          python3 - <<PY
+          from pathlib import Path
+          path = Path("k8s/identity-api-deployment.yaml")
+          text = path.read_text()
+          text = text.replace("localhost:32000/identity-service:1.0", "localhost:32000/identity-service:${GITHUB_SHA}")
+          path.write_text(text)
+          PY
+          test -f k8s/postgres-service.yaml
+          test -f k8s/redis-service.yaml
+          grep -q "containerPort: 5432" k8s/postgres-deployment.yaml
+          grep -q "localhost:32000/identity-service:${GITHUB_SHA}" k8s/identity-api-deployment.yaml
 
       - name: Apply manifests
         run: |
           microk8s kubectl apply -f k8s/identity-namespace.yaml
           microk8s kubectl apply -f k8s/
-          microk8s kubectl -n identity rollout restart deployment/identity-api
-          microk8s kubectl -n identity rollout status deployment/postgres --timeout=180s
-          microk8s kubectl -n identity rollout status deployment/redis --timeout=180s
-          microk8s kubectl -n identity rollout status deployment/identity-api --timeout=180s
+          if ! microk8s kubectl -n identity rollout status deployment/postgres --timeout=180s; then
+            microk8s kubectl -n identity get pods,svc,pvc -o wide
+            microk8s kubectl -n identity describe pods
+            exit 1
+          fi
+          if ! microk8s kubectl -n identity rollout status deployment/redis --timeout=180s; then
+            microk8s kubectl -n identity get pods,svc,pvc -o wide
+            microk8s kubectl -n identity describe pods
+            exit 1
+          fi
+          if ! microk8s kubectl -n identity rollout status deployment/identity-api --timeout=180s; then
+            microk8s kubectl -n identity get pods,svc,pvc -o wide
+            microk8s kubectl -n identity describe pods
+            microk8s kubectl -n identity logs deploy/identity-api --all-containers --tail=200 || true
+            exit 1
+          fi
           microk8s kubectl -n identity get deploy,svc,pvc,pods
+
