@@ -1,0 +1,60 @@
+name: Deploy Identity to MicroK8s
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    env:
+      POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      JWT_EXPIRE_MINUTES: ${{ secrets.JWT_EXPIRE_MINUTES }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check VM tools
+        run: |
+          command -v docker
+          command -v kompose
+          command -v microk8s
+          microk8s status --wait-ready
+          microk8s enable dns storage
+          microk8s kubectl get nodes
+
+      - name: Build identity image
+        run: docker build -t identity-service:1.0 .
+
+      - name: Import image into MicroK8s
+        run: docker save identity-service:1.0 | microk8s ctr image import -
+
+      - name: Convert Compose to Kubernetes YAML
+        run: |
+          : "${SECRET_KEY:?Add the SECRET_KEY GitHub Actions secret}"
+          export POSTGRES_USER="${POSTGRES_USER:-identity}"
+          export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-identity}"
+          export POSTGRES_DB="${POSTGRES_DB:-identity}"
+          export JWT_EXPIRE_MINUTES="${JWT_EXPIRE_MINUTES:-30}"
+          mkdir -p k8s
+          kompose convert -f compose.yaml -o k8s --namespace identity --suppress-warnings
+          cat > k8s/identity-namespace.yaml <<'EOF'
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: identity
+          EOF
+
+      - name: Apply manifests
+        run: |
+          microk8s kubectl apply -f k8s/identity-namespace.yaml
+          microk8s kubectl apply -f k8s/
+          microk8s kubectl -n identity rollout restart deployment/identity-api
+          microk8s kubectl -n identity rollout status deployment/postgres --timeout=180s
+          microk8s kubectl -n identity rollout status deployment/redis --timeout=180s
+          microk8s kubectl -n identity rollout status deployment/identity-api --timeout=180s
+          microk8s kubectl -n identity get deploy,svc,pvc,pods
